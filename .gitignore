@@ -9,12 +9,16 @@ runs/
 
 dataset/images/train/*
 dataset/images/test/*
+dataset/images/val/*
 dataset/labels/train/*
 dataset/labels/test/*
+dataset/labels/val/*
 dataset/unknown/*
 
 !dataset/images/train/.gitkeep
 !dataset/images/test/.gitkeep
+!dataset/images/val/.gitkeep
 !dataset/labels/train/.gitkeep
 !dataset/labels/test/.gitkeep
+!dataset/labels/val/.gitkeep
 !dataset/unknown/.gitkeep

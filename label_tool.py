@@ -13,6 +13,16 @@ ROOT_DIR = Path(__file__).resolve().parent
 DATASET_DIR = ROOT_DIR / "dataset"
 DATA_YAML = DATASET_DIR / "data.yaml"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+DEFAULT_CLASSES = ["HS", "HC", "HCM", "BD", "BG"]
+NO_DEFECT_OPTION = "OK"
+MAX_BACK_STEPS = 3
+CLASS_DESCRIPTIONS = {
+    "HS": "Hot Spot",
+    "HC": "Hot Cell",
+    "HCM": "Hot Cell Muti",
+    "BD": "Bypass Diode",
+    "BG": "Broken Glass",
+}
 
 
 def ensure_dataset_dirs() -> None:
@@ -34,13 +44,13 @@ def normalize_names(raw_names) -> list[str]:
         return [str(raw_names[key]) for key in sorted(raw_names, key=lambda item: int(item))]
     if isinstance(raw_names, list):
         return [str(name) for name in raw_names]
-    return ["error"]
+    return DEFAULT_CLASSES.copy()
 
 
 def load_classes() -> list[str]:
     data = load_data_yaml()
     classes = normalize_names(data.get("names"))
-    return classes or ["error"]
+    return classes or DEFAULT_CLASSES.copy()
 
 
 def write_data_yaml(classes: list[str]) -> None:
@@ -55,6 +65,13 @@ def write_data_yaml(classes: list[str]) -> None:
         yaml.safe_dump(data, file, allow_unicode=True, sort_keys=False)
 
 
+def class_display_name(class_name: str) -> str:
+    description = CLASS_DESCRIPTIONS.get(class_name)
+    if not description:
+        return class_name
+    return f"{class_name} - {description}"
+
+
 def clamp(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, value))
 
@@ -67,6 +84,15 @@ def unique_path(path: Path) -> Path:
         if not candidate.exists():
             return candidate
     raise RuntimeError(f"Cannot create unique file name for {path}")
+
+
+def list_image_files(folder: Path) -> list[Path]:
+    if not folder.exists():
+        return []
+    return sorted(
+        (path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS),
+        key=lambda path: path.name.lower(),
+    )
 
 
 class LabelTool(tk.Tk):
@@ -90,14 +116,19 @@ class LabelTool(tk.Tk):
         self.drag_start: tuple[float, float] | None = None
         self.drag_current: tuple[float, float] | None = None
         self.selected_index: int | None = None
+        self.folder_path = DATASET_DIR / "unknown"
+        self.image_files: list[Path] = []
+        self.current_image_index = -1
+        self.save_history: list[dict] = []
 
         self.class_var = tk.StringVar()
-        self.new_class_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Open an image, draw a box, choose error type, then save to Training or Test.")
+        self.image_counter_var = tk.StringVar(value="0/0")
+        self.status_var = tk.StringVar(value="Loading dataset/unknown...")
         self.remove_unknown_var = tk.BooleanVar(value=False)
 
         self._build_ui()
         self._refresh_class_combo()
+        self.load_unknown_folder()
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
@@ -105,18 +136,22 @@ class LabelTool(tk.Tk):
 
         toolbar = ttk.Frame(self, padding=(10, 8))
         toolbar.grid(row=0, column=0, sticky="ew")
-        toolbar.columnconfigure(8, weight=1)
+        toolbar.columnconfigure(9, weight=1)
 
-        ttk.Button(toolbar, text="Open Image", command=self.open_image).grid(row=0, column=0, padx=(0, 8))
-        ttk.Label(toolbar, text="Error type").grid(row=0, column=1, padx=(0, 6))
+        ttk.Button(toolbar, text="Load Unknown", command=self.load_unknown_folder).grid(row=0, column=0, padx=(0, 8))
+        ttk.Button(toolbar, text="Open Folder", command=self.open_folder).grid(row=0, column=1, padx=(0, 8))
+        ttk.Button(toolbar, text="Open Image", command=self.open_image).grid(row=0, column=2, padx=(0, 12))
+        ttk.Button(toolbar, text="Prev", command=self.previous_image).grid(row=0, column=3, padx=(0, 6))
+        ttk.Button(toolbar, text="Next", command=self.next_image).grid(row=0, column=4, padx=(0, 10))
+        ttk.Label(toolbar, textvariable=self.image_counter_var).grid(row=0, column=5, sticky="w")
+
+        ttk.Label(toolbar, text="Error type").grid(row=1, column=0, padx=(0, 6), pady=(8, 0), sticky="w")
         self.class_combo = ttk.Combobox(toolbar, textvariable=self.class_var, state="readonly", width=24)
-        self.class_combo.grid(row=0, column=2, padx=(0, 8))
+        self.class_combo.grid(row=1, column=1, padx=(0, 8), pady=(8, 0), sticky="w")
 
-        ttk.Entry(toolbar, textvariable=self.new_class_var, width=22).grid(row=0, column=3, padx=(0, 6))
-        ttk.Button(toolbar, text="Add Type", command=self.add_class).grid(row=0, column=4, padx=(0, 12))
-        ttk.Button(toolbar, text="Undo Box", command=self.undo_box).grid(row=0, column=5, padx=(0, 6))
-        ttk.Button(toolbar, text="Delete Selected", command=self.delete_selected_box).grid(row=0, column=6, padx=(0, 6))
-        ttk.Button(toolbar, text="Clear Boxes", command=self.clear_boxes).grid(row=0, column=7, padx=(0, 6))
+        ttk.Button(toolbar, text="Undo Box", command=self.undo_box).grid(row=1, column=2, padx=(0, 6), pady=(8, 0))
+        ttk.Button(toolbar, text="Delete Selected", command=self.delete_selected_box).grid(row=1, column=3, padx=(0, 6), pady=(8, 0))
+        ttk.Button(toolbar, text="Clear Boxes", command=self.clear_boxes).grid(row=1, column=4, padx=(0, 6), pady=(8, 0))
 
         body = ttk.Frame(self)
         body.grid(row=1, column=0, sticky="nsew")
@@ -151,8 +186,10 @@ class LabelTool(tk.Tk):
         save_frame.grid(row=4, column=0, sticky="ew")
         save_frame.columnconfigure(0, weight=1)
         save_frame.columnconfigure(1, weight=1)
-        ttk.Button(save_frame, text="Training", command=lambda: self.save_split("train")).grid(row=0, column=0, sticky="ew", padx=(0, 5))
-        ttk.Button(save_frame, text="Test", command=lambda: self.save_split("test")).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        save_frame.columnconfigure(2, weight=1)
+        ttk.Button(save_frame, text="Training", command=lambda: self.save_split("train")).grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        ttk.Button(save_frame, text="Test", command=lambda: self.save_split("test")).grid(row=0, column=1, sticky="ew", padx=(4, 4))
+        ttk.Button(save_frame, text="Back", command=self.undo_last_save).grid(row=0, column=2, sticky="ew", padx=(4, 0))
 
         ttk.Label(
             panel,
@@ -165,10 +202,14 @@ class LabelTool(tk.Tk):
         status.grid(row=2, column=0, sticky="ew")
 
     def _refresh_class_combo(self) -> None:
-        values = [f"{index}: {name}" for index, name in enumerate(self.classes)]
+        values = [NO_DEFECT_OPTION]
+        values.extend(f"{index}: {class_display_name(name)}" for index, name in enumerate(self.classes))
         self.class_combo["values"] = values
         if values and self.class_var.get() not in values:
             self.class_var.set(values[0])
+
+    def selected_is_no_defect(self) -> bool:
+        return self.class_var.get() == NO_DEFECT_OPTION
 
     def selected_class_id(self) -> int:
         value = self.class_var.get()
@@ -176,6 +217,62 @@ class LabelTool(tk.Tk):
             return int(value.split(":", 1)[0])
         except (ValueError, IndexError):
             return 0
+
+    def update_image_counter(self) -> None:
+        total = len(self.image_files)
+        if total <= 0 or self.current_image_index < 0:
+            self.image_counter_var.set("0/0")
+            return
+        self.image_counter_var.set(f"{self.current_image_index + 1}/{total}")
+
+    def load_unknown_folder(self) -> None:
+        self.load_folder(DATASET_DIR / "unknown")
+
+    def open_folder(self) -> None:
+        folder_path = filedialog.askdirectory(
+            title="Open image folder",
+            initialdir=str(DATASET_DIR / "unknown"),
+        )
+        if not folder_path:
+            return
+        self.load_folder(Path(folder_path))
+
+    def load_folder(self, folder: Path) -> None:
+        self.folder_path = folder
+        self.image_files = list_image_files(folder)
+        self.current_image_index = -1
+        if not self.image_files:
+            self.image_path = None
+            self.image = None
+            self.tk_image = None
+            self.boxes.clear()
+            self.selected_index = None
+            self.update_image_counter()
+            self.refresh_box_list()
+            self.redraw()
+            self.status_var.set(f"No images found in {folder}.")
+            return
+        self.load_image_at(0)
+
+    def load_image_at(self, index: int) -> None:
+        if not self.image_files:
+            self.update_image_counter()
+            return
+        self.current_image_index = max(0, min(index, len(self.image_files) - 1))
+        self.load_image(self.image_files[self.current_image_index])
+
+    def previous_image(self) -> None:
+        if not self.image_files:
+            return
+        self.load_image_at(self.current_image_index - 1)
+
+    def next_image(self) -> None:
+        if not self.image_files:
+            return
+        if self.current_image_index >= len(self.image_files) - 1:
+            self.status_var.set("Already at the last image in this folder.")
+            return
+        self.load_image_at(self.current_image_index + 1)
 
     def open_image(self) -> None:
         initial_dir = DATASET_DIR / "unknown"
@@ -189,7 +286,11 @@ class LabelTool(tk.Tk):
         )
         if not file_path:
             return
-        self.load_image(Path(file_path))
+        path = Path(file_path)
+        self.folder_path = path.parent
+        self.image_files = [path]
+        self.current_image_index = 0
+        self.load_image(path)
 
     def load_image(self, path: Path) -> None:
         try:
@@ -205,7 +306,8 @@ class LabelTool(tk.Tk):
         self.drag_start = None
         self.drag_current = None
         self.selected_index = None
-        self.status_var.set(f"Opened {path.name} ({image.width}x{image.height}).")
+        self.update_image_counter()
+        self.status_var.set(f"Opened {path.name} ({image.width}x{image.height}) from {self.folder_path}.")
         self.refresh_box_list()
         self.redraw()
 
@@ -249,6 +351,9 @@ class LabelTool(tk.Tk):
 
     def on_mouse_down(self, event: tk.Event) -> None:
         if self.image is None:
+            return
+        if self.selected_is_no_defect():
+            self.status_var.set("OK: save to Training or Test without drawing boxes.")
             return
         point = self.canvas_to_image(event.x, event.y)
         if point is None:
@@ -346,7 +451,7 @@ class LabelTool(tk.Tk):
     def draw_box(self, index: int, box: dict, selected: bool = False) -> None:
         x1, y1, x2, y2 = box["xyxy"]
         class_id = int(box["cls"])
-        class_name = self.classes[class_id] if 0 <= class_id < len(self.classes) else f"class_{class_id}"
+        class_name = class_display_name(self.classes[class_id]) if 0 <= class_id < len(self.classes) else f"class_{class_id}"
         color = "#facc15" if selected else "#38bdf8"
         self.draw_raw_box(x1, y1, x2, y2, color, f"{index + 1}. {class_name}")
 
@@ -376,7 +481,7 @@ class LabelTool(tk.Tk):
         for index, box in enumerate(self.boxes):
             x1, y1, x2, y2 = box["xyxy"]
             class_id = int(box["cls"])
-            class_name = self.classes[class_id] if 0 <= class_id < len(self.classes) else f"class_{class_id}"
+            class_name = class_display_name(self.classes[class_id]) if 0 <= class_id < len(self.classes) else f"class_{class_id}"
             self.box_list.insert(tk.END, f"{index + 1}. {class_name} [{int(x1)}, {int(y1)}, {int(x2)}, {int(y2)}]")
         if self.selected_index is not None and 0 <= self.selected_index < len(self.boxes):
             self.box_list.selection_set(self.selected_index)
@@ -386,22 +491,6 @@ class LabelTool(tk.Tk):
         selection = self.box_list.curselection()
         self.selected_index = int(selection[0]) if selection else None
         self.redraw()
-
-    def add_class(self) -> None:
-        name = self.new_class_var.get().strip()
-        if not name:
-            return
-        if name in self.classes:
-            self.status_var.set(f"Type already exists: {name}")
-            return
-        self.classes.append(name)
-        write_data_yaml(self.classes)
-        self.new_class_var.set("")
-        self._refresh_class_combo()
-        self.class_var.set(f"{len(self.classes) - 1}: {name}")
-        self.refresh_box_list()
-        self.redraw()
-        self.status_var.set(f"Added error type: {name}")
 
     def undo_box(self) -> None:
         if not self.boxes:
@@ -432,6 +521,9 @@ class LabelTool(tk.Tk):
     def set_selected_type(self) -> None:
         if self.selected_index is None or not (0 <= self.selected_index < len(self.boxes)):
             return
+        if self.selected_is_no_defect():
+            self.status_var.set("OK is for the whole image, not a box.")
+            return
         self.boxes[self.selected_index]["cls"] = self.selected_class_id()
         self.refresh_box_list()
         self.redraw()
@@ -440,8 +532,18 @@ class LabelTool(tk.Tk):
         if self.image is None or self.image_path is None:
             messagebox.showwarning("No image", "Open an image first.")
             return
+        no_defect = self.selected_is_no_defect()
+        saved_boxes = self.clone_boxes()
+        saved_class_var = self.class_var.get()
+        if no_defect and self.boxes:
+            should_save = messagebox.askyesno(
+                "Save as OK",
+                "Save this image as OK with an empty YOLO label file and ignore drawn boxes?",
+            )
+            if not should_save:
+                return
         if not self.boxes:
-            should_save = messagebox.askyesno("No boxes", "Save this image with an empty YOLO label file?")
+            should_save = no_defect or messagebox.askyesno("No boxes", "Save this image with an empty YOLO label file?")
             if not should_save:
                 return
 
@@ -455,19 +557,45 @@ class LabelTool(tk.Tk):
             suffix = ".jpg"
         destination_image = unique_path(image_dir / f"{self.image_path.stem}{suffix}")
         destination_label = label_dir / f"{destination_image.stem}.txt"
+        source_image = self.image_path
+        source_index = self.current_image_index
+        folder_path = self.folder_path
+        image_files = self.image_files.copy()
 
         try:
             self.save_image(destination_image)
-            destination_label.write_text(self.to_yolo_text(), encoding="utf-8")
-            self.remove_original_if_requested()
+            label_text = "" if no_defect else self.to_yolo_text()
+            destination_label.write_text(label_text, encoding="utf-8")
+            source_removed = self.remove_original_if_requested()
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
             return
 
-        self.status_var.set(
-            f"Saved {len(self.boxes)} box(es) to dataset/images/{split}/{destination_image.name} "
-            f"and dataset/labels/{split}/{destination_label.name}."
+        self.save_history.append({
+            "source_image": source_image,
+            "source_removed": source_removed,
+            "source_index": source_index,
+            "destination_image": destination_image,
+            "destination_label": destination_label,
+            "folder_path": folder_path,
+            "image_files": image_files,
+            "boxes": saved_boxes,
+            "class_var": saved_class_var,
+            "split": split,
+        })
+        if len(self.save_history) > MAX_BACK_STEPS:
+            self.save_history = self.save_history[-MAX_BACK_STEPS:]
+
+        label_status = "empty OK label" if no_defect else f"{len(self.boxes)} box(es)"
+        back_status = f" Back history: {len(self.save_history)}/{MAX_BACK_STEPS}."
+        saved_message = (
+            f"Saved {label_status} to dataset/images/{split}/{destination_image.name} "
+            f"and dataset/labels/{split}/{destination_label.name}.{back_status}"
         )
+        if self.advance_after_save(source_image, source_removed):
+            self.status_var.set(f"{saved_message} Next: {self.image_path.name}.")
+        else:
+            self.status_var.set(f"{saved_message} No more images after this one.")
 
     def save_image(self, destination: Path) -> None:
         if self.image is None:
@@ -478,16 +606,106 @@ class LabelTool(tk.Tk):
         else:
             self.image.save(destination)
 
-    def remove_original_if_requested(self) -> None:
-        if not self.remove_unknown_var.get() or self.image_path is None:
+    def clone_boxes(self) -> list[dict]:
+        return [{"cls": box["cls"], "xyxy": box["xyxy"].copy()} for box in self.boxes]
+
+    def undo_last_save(self) -> None:
+        if not self.save_history:
+            self.status_var.set("Nothing to back.")
             return
+        action = self.save_history[-1]
+
+        source_image: Path = action["source_image"]
+        destination_image: Path = action["destination_image"]
+        destination_label: Path = action["destination_label"]
+        source_removed: bool = action["source_removed"]
+
+        if self.image_path != source_image and self.boxes:
+            should_undo = messagebox.askyesno(
+                "Back",
+                "Undo the last save and return to the previous image? Unsaved boxes on the current image will be lost.",
+            )
+            if not should_undo:
+                return
+
+        try:
+            if source_removed and not source_image.exists() and destination_image.exists():
+                source_image.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(destination_image, source_image)
+            destination_label.unlink(missing_ok=True)
+            destination_image.unlink(missing_ok=True)
+        except Exception as exc:
+            messagebox.showerror("Back failed", str(exc))
+            return
+
+        self.folder_path = action["folder_path"]
+        self.image_files = [
+            path for path in action["image_files"] if path.exists() or path.resolve() == source_image.resolve()
+        ]
+        if source_image not in self.image_files and source_image.exists():
+            self.image_files.insert(min(action["source_index"], len(self.image_files)), source_image)
+
+        try:
+            self.current_image_index = max(0, self.image_files.index(source_image))
+        except ValueError:
+            self.current_image_index = min(max(action["source_index"], 0), max(len(self.image_files) - 1, 0))
+
+        if source_image.exists():
+            self.load_image(source_image)
+            self.boxes = self.clone_action_boxes(action)
+            self.class_var.set(action["class_var"])
+            self.refresh_box_list()
+            self.redraw()
+        else:
+            self.update_image_counter()
+
+        self.save_history.pop()
+        self.status_var.set(
+            f"Back: removed saved {action['split']} copy and returned to {source_image.name}. "
+            f"Remaining back history: {len(self.save_history)}/{MAX_BACK_STEPS}."
+        )
+
+    def clone_action_boxes(self, action: dict) -> list[dict]:
+        return [{"cls": box["cls"], "xyxy": box["xyxy"].copy()} for box in action["boxes"]]
+
+    def remove_original_if_requested(self) -> bool:
+        if not self.remove_unknown_var.get() or self.image_path is None:
+            return False
         unknown_dir = (DATASET_DIR / "unknown").resolve()
         source = self.image_path.resolve()
         try:
             source.relative_to(unknown_dir)
         except ValueError:
-            return
+            return False
         source.unlink(missing_ok=True)
+        return True
+
+    def advance_after_save(self, source_image: Path, source_removed: bool) -> bool:
+        if not self.image_files:
+            return False
+
+        if source_removed:
+            removed_index = self.current_image_index
+            self.image_files = [path for path in self.image_files if path.resolve() != source_image.resolve()]
+            if not self.image_files:
+                self.image_path = None
+                self.image = None
+                self.tk_image = None
+                self.boxes.clear()
+                self.selected_index = None
+                self.current_image_index = -1
+                self.update_image_counter()
+                self.refresh_box_list()
+                self.redraw()
+                return False
+            self.load_image_at(min(removed_index, len(self.image_files) - 1))
+            return True
+
+        next_index = self.current_image_index + 1
+        if next_index >= len(self.image_files):
+            return False
+        self.load_image_at(next_index)
+        return True
 
     def to_yolo_text(self) -> str:
         if self.image is None:

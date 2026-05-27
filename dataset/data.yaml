@@ -2,6 +2,9 @@ path: dataset
 train: images/train
 val: images/test
 test: images/test
-
 names:
-  0: error
+  0: HS
+  1: HC
+  2: HCM
+  3: BD
+  4: BG
