@@ -29,6 +29,7 @@ def ensure_dataset_dirs() -> None:
     for split in ("train", "test"):
         (DATASET_DIR / "images" / split).mkdir(parents=True, exist_ok=True)
         (DATASET_DIR / "labels" / split).mkdir(parents=True, exist_ok=True)
+    (DATASET_DIR / "labels" / "unknown").mkdir(parents=True, exist_ok=True)
     (DATASET_DIR / "unknown").mkdir(parents=True, exist_ok=True)
 
 
@@ -313,6 +314,7 @@ class LabelTool(tk.Tk):
 
     def load_existing_boxes(self, path: Path, image_size: tuple[int, int]) -> list[dict]:
         label_paths = [
+            DATASET_DIR / "labels" / "unknown" / f"{path.stem}.txt",
             DATASET_DIR / "labels" / "train" / f"{path.stem}.txt",
             DATASET_DIR / "labels" / "test" / f"{path.stem}.txt",
             DATASET_DIR / "labels" / "val" / f"{path.stem}.txt",
@@ -677,6 +679,7 @@ class LabelTool(tk.Tk):
             source.relative_to(unknown_dir)
         except ValueError:
             return False
+        (DATASET_DIR / "labels" / "unknown" / f"{source.stem}.txt").unlink(missing_ok=True)
         source.unlink(missing_ok=True)
         return True
 

@@ -1,8 +1,11 @@
 .venv/
+wheelhouse/
 __pycache__/
 *.py[cod]
+*.cache
 
 runs/
+training_runs/
 *.pt
 *.onnx
 *.engine
@@ -13,7 +16,10 @@ dataset/images/val/*
 dataset/labels/train/*
 dataset/labels/test/*
 dataset/labels/val/*
+dataset/labels/unknown/*
 dataset/unknown/*
+dataset/val_defects.txt
+dataset/data_train_all_val_defects.yaml
 
 !dataset/images/train/.gitkeep
 !dataset/images/test/.gitkeep
@@ -21,4 +27,5 @@ dataset/unknown/*
 !dataset/labels/train/.gitkeep
 !dataset/labels/test/.gitkeep
 !dataset/labels/val/.gitkeep
+!dataset/labels/unknown/.gitkeep
 !dataset/unknown/.gitkeep
